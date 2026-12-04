@@ -32,10 +32,6 @@ type PendingOp =
   | { kind: 'start' | 'stop' | 'remove' | 'logs'; id: string }
   | { kind: 'recheck' | 'save' | 'refresh' };
 
-const PROVIDER_LABEL: Record<Provider, string> = {
-  opentunnel: 'OpenTunnel',
-};
-
 const OS_LABEL: Record<SetupOs, string> = {
   linux: 'Linux',
   darwin: 'macOS',
@@ -95,10 +91,20 @@ let ready = false;
 let urlTimer: ReturnType<typeof setTimeout> | undefined;
 let startTimer: ReturnType<typeof setTimeout> | undefined;
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+let logsTimer: ReturnType<typeof setTimeout> | undefined;
+let logsPolling = false;
+const logsRequestSeq = new Map<string, number>();
+let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let urlPolls = 0;
 let startPolls = 0;
+let formError = '';
+let formSuccess = '';
+let formInvalid: '' | 'name' | 'port' | 'confirm' = '';
+let justSaved = false;
 const START_POLL_INTERVAL = 2000;
 const START_POLL_LIMIT = 150; // ~5 minutes while a tunnel is starting
+const LOGS_POLL_INTERVAL = 2000;
+const SVG_NS = 'http://www.w3.org/2000/svg';
 
 function el(parent: HTMLElement, className = '', tag: keyof HTMLElementTagNameMap = 'div') {
   const node = document.createElement(tag);
@@ -113,10 +119,58 @@ function text(parent: HTMLElement, content: string, className = '', tag: keyof H
   return node;
 }
 
+function svgNode<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>): SVGElementTagNameMap[K] {
+  const node = document.createElementNS(SVG_NS, tag) as SVGElementTagNameMap[K];
+  for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+  return node;
+}
+
+function strokeIcon(paths: string[], size = 14): SVGSVGElement {
+  const svg = svgNode('svg', {
+    width: String(size),
+    height: String(size),
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': '1.8',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': 'true',
+  });
+  for (const d of paths) svg.append(svgNode('path', { d }));
+  return svg;
+}
+
+function brandMark(): SVGSVGElement {
+  const svg = svgNode('svg', {
+    width: '20',
+    height: '20',
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    'aria-hidden': 'true',
+  });
+  svg.append(svgNode('path', {
+    d: 'M4 18V11a8 8 0 0 1 16 0v7h-4v-7a4 4 0 0 0-8 0v7H4Z',
+    fill: 'currentColor',
+  }));
+  svg.append(svgNode('path', {
+    d: 'm11 16-1 5m3-5 1 5',
+    stroke: 'currentColor',
+    'stroke-width': '1.8',
+    'stroke-linecap': 'round',
+  }));
+  return svg;
+}
+
 function isPending(kind: PendingOp['kind'], id?: string): boolean {
   if (!pending || pending.kind !== kind) return false;
   if (id === undefined) return true;
   return 'id' in pending && pending.id === id;
+}
+
+function logLineCount(value: string | undefined): number {
+  if (!value) return 0;
+  return value.split(/\r?\n/).filter((line) => line.trim().length > 0).length;
 }
 
 function clearNotice() {
@@ -157,6 +211,25 @@ function btn(
   });
 }
 
+function refreshButton(parent: HTMLElement) {
+  const refreshing = isPending('refresh');
+  const node = document.createElement('button');
+  node.type = 'button';
+  node.className = 'icon-btn refresh-btn';
+  node.title = 'Refresh tunnels';
+  node.setAttribute('aria-label', 'Refresh tunnels');
+  node.disabled = busy || refreshing;
+  if (refreshing) {
+    const spinner = el(node, 'icon-spinner', 'span');
+    spinner.setAttribute('aria-hidden', 'true');
+  } else {
+    node.append(strokeIcon(['M20 11a8 8 0 1 0-.6 4', 'M20 4v7h-7']));
+  }
+  node.addEventListener('click', () => { void refresh({ manual: true }); });
+  parent.append(node);
+  return node;
+}
+
 function trashButton(
   parent: HTMLElement,
   label: string,
@@ -166,7 +239,7 @@ function trashButton(
 ) {
   const node = document.createElement('button');
   node.type = 'button';
-  node.className = 'icon-btn';
+  node.className = 'icon-btn danger';
   node.title = label;
   node.setAttribute('aria-label', label);
   node.disabled = (busy && !loading) || disabled || loading;
@@ -174,27 +247,20 @@ function trashButton(
   if (loading) {
     mountSpinner(node, { size: 'sm' });
   } else {
-    const svgNs = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(svgNs, 'svg');
-    svg.setAttribute('width', '14');
-    svg.setAttribute('height', '14');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '1.8');
-    svg.setAttribute('stroke-linecap', 'round');
-    svg.setAttribute('stroke-linejoin', 'round');
-    svg.setAttribute('aria-hidden', 'true');
-    for (const d of ['M3 6h18', 'M8 6V4h8v2', 'M19 6l-1 14H6L5 6', 'M10 11v6', 'M14 11v6']) {
-      const path = document.createElementNS(svgNs, 'path');
-      path.setAttribute('d', d);
-      svg.append(path);
-    }
-    node.append(svg);
+    node.append(strokeIcon(['M3 6h18', 'M8 6V4h8v2', 'M19 6l-1 14H6L5 6', 'M10 11v6', 'M14 11v6']));
   }
   node.addEventListener('click', onClick);
   parent.append(node);
   return node;
+}
+
+function clearFormFlash() {
+  if (saveTimer !== undefined) {
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+  }
+  justSaved = false;
+  formSuccess = '';
 }
 
 function resetForm(preset?: Tunnel) {
@@ -203,11 +269,15 @@ function resetForm(preset?: Tunnel) {
   form.publicConfirmed = Boolean(preset); // An existing entry was confirmed at creation.
   form.keepRunning = preset?.keepRunning ?? false;
   editing = preset?.id ?? null;
+  formError = '';
+  formSuccess = '';
+  formInvalid = '';
 }
 
 function openCreate() {
   error = '';
   clearNotice();
+  clearFormFlash();
   resetForm();
   tab = 'tunnels';
   view = 'form';
@@ -217,9 +287,31 @@ function openCreate() {
 function openEdit(t: Tunnel) {
   error = '';
   clearNotice();
+  clearFormFlash();
   resetForm(t);
   tab = 'tunnels';
   view = 'form';
+  render();
+}
+
+function closeForm() {
+  editing = null;
+  view = 'list';
+  error = '';
+  formError = '';
+  formInvalid = '';
+  clearFormFlash();
+  render();
+}
+
+function switchView(next: 'tunnels' | 'accounts') {
+  tab = next;
+  view = 'list';
+  error = '';
+  formError = '';
+  formInvalid = '';
+  clearNotice();
+  clearFormFlash();
   render();
 }
 
@@ -281,6 +373,13 @@ async function refresh(options?: { quiet?: boolean; manual?: boolean }) {
     const nextPlatform = normalizePlatform(data.platform);
     const prevSnapshot = JSON.stringify({ tunnels, providers, serverPlatform });
     tunnels = data.tunnels;
+    const liveIds = new Set(tunnels.map((t) => t.id));
+    for (const id of Object.keys(logsById)) {
+      if (!liveIds.has(id)) {
+        delete logsById[id];
+        logsRequestSeq.delete(id);
+      }
+    }
     providers = nextProviders;
     serverPlatform = nextPlatform;
     if (!options?.quiet) error = '';
@@ -340,6 +439,10 @@ async function act(
   error = '';
   clearNotice();
   confirmAction = null;
+  if (op.kind === 'save') {
+    formError = '';
+    formInvalid = '';
+  }
   render();
   try {
     const data = await request(method, path, body);
@@ -357,7 +460,18 @@ async function act(
     }
     return data;
   } catch (e) {
-    error = (e as Error).message;
+    if (op.kind === 'save') {
+      formError = (e as Error).message;
+      formInvalid = '';
+      formSuccess = '';
+      justSaved = false;
+      if (saveTimer !== undefined) {
+        clearTimeout(saveTimer);
+        saveTimer = undefined;
+      }
+    } else {
+      error = (e as Error).message;
+    }
     if (!options?.skipRefresh) {
       await refresh({ quiet: true });
     }
@@ -382,10 +496,14 @@ async function loadLogs(id: string) {
   pending = { kind: 'logs', id };
   error = '';
   clearNotice();
+  const seq = (logsRequestSeq.get(id) ?? 0) + 1;
+  logsRequestSeq.set(id, seq);
   render();
   try {
     const data = await request('GET', `/logs?id=${encodeURIComponent(id)}`);
-    logsById[id] = data.output || data.lastError || 'No logs recorded yet.';
+    if ((logsRequestSeq.get(id) ?? 0) === seq) {
+      logsById[id] = data.output || data.lastError || '';
+    }
   } catch (e) {
     error = (e as Error).message;
   } finally {
@@ -395,55 +513,150 @@ async function loadLogs(id: string) {
   }
 }
 
-function renderTopbar(target: HTMLElement) {
-  const bar = el(target, 'topbar');
-  const tabsWrap = el(bar);
-  mountTabs(tabsWrap, {
-    trackBackground: true,
-    activeId: tab,
-    items: [
-      { id: 'tunnels', label: 'Tunnels', count: tunnels.length },
-      { id: 'accounts', label: 'Accounts' },
-    ],
-    onChange: (next) => {
-      tab = next as 'tunnels' | 'accounts';
-      view = 'list';
-      error = '';
-      clearNotice();
-      render();
-    },
-  });
-  const right = el(bar, 'topbar-actions');
-  const refreshing = isPending('refresh');
-  btn(
-    right,
-    refreshing ? 'Refreshing…' : 'Refresh',
-    () => { void refresh({ manual: true }); },
-    'ghost',
-    'sm',
-    false,
-    refreshing,
-  );
-  if (view !== 'form' && (tunnels.length > 0 || tab === 'accounts')) {
-    btn(right, 'New tunnel', openCreate, 'default', 'sm');
+function scheduleLogsWatch() {
+  const watching = tab === 'tunnels' && view === 'list' && Object.keys(logsById).length > 0;
+  if (!watching) {
+    if (logsTimer !== undefined) {
+      clearTimeout(logsTimer);
+      logsTimer = undefined;
+    }
+    return;
+  }
+  if (logsTimer !== undefined) return; // Already scheduled: never stack polls.
+  if (logsPolling) return; // A poll already in flight; it schedules the next one.
+  logsTimer = setTimeout(() => {
+    logsTimer = undefined;
+    void pollLogs();
+  }, LOGS_POLL_INTERVAL);
+}
+
+async function pollLogs() {
+  if (logsPolling) return;
+  logsPolling = true;
+  try {
+    const ids = Object.keys(logsById);
+    if (!ids.length) return;
+    const updates = await Promise.all(ids.map(async (id) => {
+      const seq = (logsRequestSeq.get(id) ?? 0) + 1;
+      logsRequestSeq.set(id, seq);
+      try {
+        const data = await request('GET', `/logs?id=${encodeURIComponent(id)}`);
+        return { id, seq, output: data.output || data.lastError || '' };
+      } catch {
+        return null; // Keep the last known text if a poll fails.
+      }
+    }));
+    let changed = false;
+    for (const update of updates) {
+      if (!update) continue;
+      if (logsById[update.id] === undefined) {
+        // View closed (or tunnel removed) while fetching; drop the stale
+        // sequence only when no newer request has taken it over.
+        if ((logsRequestSeq.get(update.id) ?? 0) === update.seq) logsRequestSeq.delete(update.id);
+        continue;
+      }
+      if ((logsRequestSeq.get(update.id) ?? 0) !== update.seq) continue; // A newer request won.
+      if (logsById[update.id] !== update.output) {
+        logsById[update.id] = update.output;
+        changed = true;
+      }
+    }
+    if (changed) render();
+  } finally {
+    logsPolling = false;
+    scheduleLogsWatch();
   }
 }
 
-function renderStatusStrip(target: HTMLElement) {
-  const strip = el(target, 'status-strip');
-  const pill = el(strip, 'account-pill', 'button') as HTMLButtonElement;
+function statusCopy(): { label: string; tone: 'success' | 'error' } {
+  if (serverPlatform === 'win32') return { label: 'Unsupported', tone: 'error' };
+  if (!providers.opentunnel.cli) return { label: 'CLI missing', tone: 'error' };
+  return { label: 'CLI Ready', tone: 'success' };
+}
+
+function renderHeader(target: HTMLElement) {
+  const header = el(target, 'panel-head');
+  const brand = el(header, 'brand');
+  const mark = el(brand, 'brand-mark');
+  mark.setAttribute('aria-hidden', 'true');
+  mark.append(brandMark());
+  const brandText = el(brand, 'brand-text');
+  text(brandText, 'OpenTunnel', 'brand-name', 'span');
+  text(brandText, 'Public URLs from this machine', 'brand-sub', 'span');
+
+  const status = statusCopy();
+  const pill = el(header, 'status-pill', 'button') as HTMLButtonElement;
   pill.type = 'button';
-  pill.title = !providers.opentunnel.cli
-    ? 'opentunnel CLI missing — click for install guide'
-    : 'Open provider details';
-  const dot = el(pill, 'dot', 'span');
-  dot.dataset.tone = !providers.opentunnel.cli ? 'error' : 'success';
-  text(pill, 'OpenTunnel', 'account-pill-label', 'span');
-  text(pill, !providers.opentunnel.cli ? 'CLI missing' : 'Ready', 'account-pill-value', 'span');
-  pill.addEventListener('click', () => {
-    tab = 'accounts';
-    render();
+  pill.dataset.tone = status.tone;
+  pill.title = status.tone === 'success'
+    ? 'OpenTunnel CLI is ready. Open Accounts.'
+    : 'OpenTunnel CLI needs attention. Open Accounts.';
+  const dot = el(pill, 'status-dot', 'span');
+  dot.setAttribute('aria-hidden', 'true');
+  text(pill, status.label, 'status-pill-label', 'span');
+  pill.addEventListener('click', () => switchView('accounts'));
+}
+
+function activeTabId(): 'tunnels' | 'new' | 'accounts' {
+  if (view === 'form') return 'new';
+  return tab === 'accounts' ? 'accounts' : 'tunnels';
+}
+
+function renderTabs(target: HTMLElement) {
+  const wrap = el(target, 'panel-tabs');
+  mountTabs(wrap, {
+    trackBackground: true,
+    activeId: activeTabId(),
+    items: [
+      { id: 'tunnels', label: 'Tunnels', count: tunnels.length },
+      { id: 'new', label: 'New tunnel' },
+      { id: 'accounts', label: 'Accounts' },
+    ],
+    onChange: (next) => {
+      if (next === 'new') {
+        openCreate();
+        return;
+      }
+      switchView(next === 'accounts' ? 'accounts' : 'tunnels');
+    },
   });
+}
+
+function renderToolbar(target: HTMLElement) {
+  const bar = el(target, 'list-toolbar');
+  text(bar, 'Your tunnels', 'toolbar-title', 'span');
+  const actions = el(bar, 'toolbar-actions');
+  refreshButton(actions);
+  const blocked = !providers.opentunnel.cli || serverPlatform === 'win32';
+  if (!tunnels.length && blocked) {
+    btn(actions, 'Setup & accounts', () => switchView('accounts'), 'default', 'sm');
+  } else {
+    btn(actions, 'New tunnel', openCreate, 'default', 'sm');
+  }
+}
+
+function markFieldInvalid(wrapper: HTMLElement, invalid: boolean) {
+  const field = wrapper.querySelector<HTMLElement>('.oc-sdk-field');
+  const input = wrapper.querySelector<HTMLElement>('.oc-sdk-input');
+  if (field) field.dataset.invalid = invalid ? 'true' : 'false';
+  if (input) input.setAttribute('aria-invalid', invalid ? 'true' : 'false');
+}
+
+function focusFormProblem() {
+  if (formInvalid === 'confirm') {
+    root.querySelector<HTMLElement>('.switch-card.is-invalid .oc-sdk-check')?.focus();
+    return;
+  }
+  root.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+}
+
+function tunnelState(t: Tunnel, removing: boolean, starting: boolean, stopping: boolean) {
+  if (removing) return { label: 'Removing', tone: 'info' as const, inProgress: true };
+  if (starting) return { label: 'Starting', tone: 'info' as const, inProgress: true };
+  if (stopping) return { label: 'Stopping', tone: 'info' as const, inProgress: true };
+  if (t.pid) return { label: 'Running', tone: 'success' as const, inProgress: false };
+  if (t.error) return { label: 'Error', tone: 'error' as const, inProgress: false };
+  return { label: 'Stopped', tone: 'neutral' as const, inProgress: false };
 }
 
 function renderTunnelCard(target: HTMLElement, t: Tunnel) {
@@ -454,40 +667,38 @@ function renderTunnelCard(target: HTMLElement, t: Tunnel) {
   const loadingLogs = isPending('logs', t.id);
   const resolvingUrl = Boolean(t.pid) && !t.url && urlPolls < 8;
   const missingCli = !providers.opentunnel.cli || serverPlatform === 'win32';
-  const startingNotice = 'OpenTunnel is starting; certificate verification can take a few minutes.';
-  const startMessage = (data: any, fallback: string) => (data?.tunnel?.starting ? startingNotice : fallback);
+  const startMessage = (data: any, fallback: string) => (data?.tunnel?.starting
+    ? 'OpenTunnel is starting. Certificate verification can take a few minutes.'
+    : fallback);
+  const state = tunnelState(t, removing, starting, stopping);
 
   const card = el(target, logsVisible ? 'card is-selected' : 'card');
+  card.dataset.state = removing || starting || stopping ? 'starting' : t.pid ? 'running' : 'stopped';
 
-  const head = el(card, 'tunnel-head');
-  const info = el(head, 'tunnel-info');
-  const titleRow = el(info, 'tunnel-title-row');
-  text(titleRow, t.name, 'tunnel-name', 'span');
+  const head = el(card, 'card-head');
+  const info = el(head, 'card-main');
+  const titleRow = el(info, 'card-title');
+  text(titleRow, t.name, 'card-name', 'span');
   text(titleRow, `:${t.port}`, 'port-chip', 'span');
-  mountBadge(el(titleRow), {
-    label: removing
-      ? 'Removing'
-      : starting
-        ? 'Starting'
-        : stopping
-          ? 'Stopping'
-          : t.pid
-            ? 'Running'
-            : t.error
-              ? 'Error'
-              : 'Stopped',
-    tone: removing || starting || stopping ? 'info' : t.pid ? 'success' : t.error ? 'error' : 'neutral',
-  });
+  const pill = el(titleRow, 'state');
+  pill.dataset.tone = state.tone;
+  if (state.inProgress) {
+    const spinner = el(pill, 'state-spinner', 'span');
+    spinner.setAttribute('aria-hidden', 'true');
+  }
+  text(pill, state.label, 'state-label', 'span');
 
-  const meta = el(info, 'tunnel-meta');
-  text(meta, `HTTP · ${PROVIDER_LABEL[t.provider]} · Public`, '', 'span');
+  const meta = el(info, 'meta');
+  text(meta, 'Public', '', 'span');
+  text(meta, 'HTTP', '', 'span');
   if (t.keepRunning) {
-    text(meta, '· Keep running', '', 'span');
+    const keep = text(meta, 'Keep running', '', 'span');
+    keep.title = 'Stays up after OpenChamber exits.';
   }
 
-  const cta = el(head, 'actions');
+  const headActions = el(head, 'actions');
   btn(
-    cta,
+    headActions,
     t.starting ? 'Cancel start' : starting ? 'Starting…' : stopping ? 'Stopping…' : t.pid ? 'Stop' : 'Start',
     () => {
       if (t.starting) {
@@ -503,12 +714,87 @@ function renderTunnelCard(target: HTMLElement, t: Tunnel) {
       );
     },
     t.pid ? 'outline' : 'default',
-    'xs',
+    'sm',
     removing || (!t.pid && missingCli),
     !t.starting && (starting || stopping),
   );
+
+  if (t.url) {
+    const urlRow = el(card, 'url-row');
+    const link = el(urlRow, 'url-link', 'button') as HTMLButtonElement;
+    link.type = 'button';
+    link.textContent = t.url;
+    link.title = t.url;
+    link.addEventListener('click', () => void host.openUrl(t.url!));
+    btn(urlRow, 'Copy', () => void copyText(t.url!, 'Tunnel URL'), 'ghost', 'xs', false, false, true);
+  } else if (resolvingUrl) {
+    const row = el(card, 'resolving');
+    mountSpinner(row, { size: 'sm' });
+    text(row, 'Waiting for the public URL…', '', 'span');
+  }
+
+  if (starting) {
+    const note = text(card, 'Certificate verification can take a few minutes. You can cancel this start.', 'note', 'div');
+    note.setAttribute('role', 'status');
+  }
+
+  if (t.error && !t.pid) {
+    text(card, t.error, 'error-note');
+  } else if (!t.pid && missingCli) {
+    const warn = el(card, 'cli-warning');
+    text(warn, 'OpenTunnel needs the opentunnel CLI on a Linux or macOS server.', 'confirm-text');
+    const warnActions = el(warn, 'actions');
+    btn(warnActions, 'Install docs', () => void host.openUrl(CLI_GUIDES.opentunnel.docsUrl), 'ghost', 'xs', false, false, true);
+    btn(warnActions, 'Setup', () => switchView('accounts'), 'outline', 'xs');
+  }
+
+  if (confirmAction?.id === t.id && confirmAction.kind === 'remove') {
+    const strip = el(card, 'confirm-strip');
+    text(strip, `Remove "${t.name}" locally? The provider tunnel is not deleted.`, 'confirm-text');
+    const confirmActions = el(strip, 'actions');
+    btn(
+      confirmActions,
+      removing ? 'Removing…' : 'Remove',
+      () => void act({ kind: 'remove', id: t.id }, 'DELETE', '/tunnels', { id: t.id }, 'Local entry removed.', () => {
+        delete logsById[t.id];
+        logsRequestSeq.delete(t.id);
+      }),
+      'destructive',
+      'xs',
+      false,
+      removing,
+    );
+    btn(confirmActions, 'Cancel', () => { confirmAction = null; render(); }, 'ghost', 'xs', removing);
+  }
+
+  const foot = el(card, 'card-foot');
+  const footActions = el(foot, 'actions');
+  const logsWrap = el(footActions);
+  const logsButton = mountButton(logsWrap, {
+    label: loadingLogs ? 'Loading…' : logsVisible ? 'Hide logs' : 'Logs',
+    variant: 'ghost',
+    size: 'xs',
+    disabled: busy && !loadingLogs,
+    loading: loadingLogs,
+    onClick: () => {
+      if (logsVisible) {
+        delete logsById[t.id];
+        logsRequestSeq.delete(t.id);
+        render();
+      } else {
+        void loadLogs(t.id);
+      }
+    },
+  });
+  void logsButton;
+  const logsNode = logsWrap.querySelector('button');
+  if (logsNode) {
+    logsNode.setAttribute('aria-expanded', String(logsVisible));
+    if (logsVisible) logsNode.setAttribute('aria-controls', `logs-${t.id}`);
+  }
+  btn(footActions, 'Edit', () => openEdit(t), 'ghost', 'xs', Boolean(t.pid) || removing || t.starting === true);
   trashButton(
-    cta,
+    foot,
     `Remove ${t.name} locally`,
     () => {
       confirmAction = confirmAction?.id === t.id && confirmAction.kind === 'remove'
@@ -520,89 +806,35 @@ function renderTunnelCard(target: HTMLElement, t: Tunnel) {
     removing,
   );
 
-  if (starting) {
-    text(card, 'First start can take a few minutes while the certificate is verified.', 'muted');
-  }
-  if (t.keepRunning) {
-    text(card, 'Keep running is on: this tunnel stays up after OpenChamber exits.', 'muted');
-  }
-
-  if (confirmAction?.id === t.id && confirmAction.kind === 'remove') {
-    const strip = el(card, 'confirm-strip');
-    strip.dataset.tone = 'error';
-    text(strip, `Remove "${t.name}" locally? The provider tunnel is not deleted.`, 'confirm-text');
-    const cActions = el(strip, 'actions');
-    btn(
-      cActions,
-      removing ? 'Removing…' : 'Remove',
-      () => void act({ kind: 'remove', id: t.id }, 'DELETE', '/tunnels', { id: t.id }, 'Local entry removed.', () => {
-        delete logsById[t.id];
-      }),
-      'destructive',
-      'xs',
-      false,
-      removing,
-    );
-    btn(cActions, 'Cancel', () => { confirmAction = null; render(); }, 'ghost', 'xs', removing);
-  }
-
-  if (t.url) {
-    const urlRow = el(card, 'url-row');
-    const link = el(urlRow, 'url-link', 'button') as HTMLButtonElement;
-    link.type = 'button';
-    link.textContent = t.url;
-    link.addEventListener('click', () => void host.openUrl(t.url!));
-    btn(urlRow, 'Copy', () => void copyText(t.url!, 'Tunnel URL'), 'ghost', 'xs', false, false, true);
-  } else if (resolvingUrl) {
-    mountSpinner(el(card), { size: 'sm', label: 'Waiting for tunnel URL…' });
-  }
-
-  if (t.error && !t.pid) {
-    text(card, t.error, 'error-note');
-  } else if (!t.pid && missingCli) {
-    const warn = el(card, 'cli-warning');
-    text(warn, 'OpenTunnel needs the opentunnel CLI on a Linux or macOS server.', 'confirm-text');
-    const wActions = el(warn, 'actions');
-    btn(wActions, 'Install docs ↗', () => void host.openUrl(CLI_GUIDES.opentunnel.docsUrl), 'ghost', 'xs', false, false, true);
-    btn(wActions, 'Setup', () => { tab = 'accounts'; render(); }, 'outline', 'xs');
-  }
-
-  const foot = el(card, 'tunnel-foot');
-  const leftFoot = el(foot, 'actions');
-  btn(
-    leftFoot,
-    loadingLogs ? 'Loading…' : logsVisible ? 'Hide logs' : 'Logs',
-    () => {
-      if (logsVisible) {
-        delete logsById[t.id];
-        render();
-      } else {
-        void loadLogs(t.id);
-      }
-    },
-    'ghost',
-    'xs',
-    false,
-    loadingLogs,
-  );
-  btn(leftFoot, 'Edit', () => openEdit(t), 'ghost', 'xs', Boolean(t.pid) || removing || t.starting === true);
-
   if (logsVisible) {
-    const details = el(card, 'tunnel-details');
-    const pre = el(details, 'log-box', 'pre');
-    pre.textContent = logsById[t.id] ?? '';
+    const logs = el(card, 'logs');
+    logs.id = `logs-${t.id}`;
+    const logsHead = el(logs, 'logs-head');
+    const logsTitle = el(logsHead, 'logs-title');
+    const liveDot = el(logsTitle, 'live-dot', 'span');
+    liveDot.setAttribute('aria-hidden', 'true');
+    text(logsTitle, 'Logs · live', '', 'span');
+    const count = logLineCount(logsById[t.id]);
+    text(logsHead, `${count} ${count === 1 ? 'line' : 'lines'}`, 'logs-count', 'span');
+    const body = el(logs, 'logs-body', 'pre');
+    body.textContent = logsById[t.id] || 'No log output yet.';
+    body.tabIndex = 0;
+    body.setAttribute('aria-label', `Logs for ${t.name}`);
   }
 }
 
 function renderTunnelsTab(target: HTMLElement) {
-  renderStatusStrip(target);
+  renderToolbar(target);
 
   if (!tunnels.length) {
-    if (!providers.opentunnel.cli) {
+    const blocked = !providers.opentunnel.cli || serverPlatform === 'win32';
+    if (blocked) {
       mountEmpty(el(target), {
-        title: 'Install the OpenTunnel CLI to get started',
-        body: 'Install opentunnel on the OpenChamber server. Open Accounts for the install command and docs.',
-        action: { label: 'Setup & accounts', onClick: () => { tab = 'accounts'; render(); } },
+        title: !providers.opentunnel.cli ? 'Install OpenTunnel CLI to get started' : 'No tunnels yet',
+        body: !providers.opentunnel.cli
+          ? 'Install opentunnel on the OpenChamber server. Open Accounts for the install command and docs.'
+          : 'OpenTunnel needs a Linux or macOS server. Open Accounts for details.',
+        action: { label: 'Setup & accounts', onClick: () => switchView('accounts') },
       });
     } else {
       mountEmpty(el(target), {
@@ -620,17 +852,38 @@ function renderTunnelsTab(target: HTMLElement) {
   }
 }
 
-function renderSetupBox(card: HTMLElement) {
+function renderAccountsTab(target: HTMLElement) {
+  const stack = el(target, 'stack');
+  const card = el(stack, 'card account-card');
+  const ready = providers.opentunnel.cli && serverPlatform !== 'win32';
   const guide = CLI_GUIDES.opentunnel;
   const os = setupOsByProvider.opentunnel ?? serverPlatform;
   const step = guide.steps[os];
-  const rechecking = isPending('recheck');
 
-  const box = el(card, 'setup-box');
-  const head = el(box, 'setup-head');
-  text(head, `Install ${guide.bin}`, 'setup-title', 'span');
+  const head = el(card, 'account-head');
+  const titleWrap = el(head, 'account-title-wrap');
+  text(titleWrap, 'OpenTunnel CLI', 'account-title', 'h2');
+  const meta = el(titleWrap, 'meta');
+  text(meta, 'Linux & macOS', '', 'span');
+  text(meta, 'No account needed', '', 'span');
+  mountBadge(el(head), {
+    label: serverPlatform === 'win32' ? 'Unsupported' : ready ? 'Ready' : 'CLI missing',
+    tone: ready ? 'success' : 'error',
+  });
 
-  const osSwitch = el(head, 'os-switch');
+  text(
+    card,
+    serverPlatform === 'win32'
+      ? 'OpenTunnel runs on Linux and macOS servers only. Windows servers are not supported.'
+      : ready
+        ? 'The CLI is installed on this server. Public URLs are unauthenticated; local targets must be HTTP.'
+        : 'opentunnel was not found on PATH on the OpenChamber server. Install it, then re-check.',
+    'account-meta',
+  );
+
+  const osRow = el(card, 'account-os');
+  text(osRow, 'Install command', 'account-label', 'span');
+  const osSwitch = el(osRow, 'os-switch');
   for (const key of ['linux', 'darwin', 'win32'] as const) {
     const osBtn = el(osSwitch, 'os-btn', 'button') as HTMLButtonElement;
     osBtn.type = 'button';
@@ -642,83 +895,91 @@ function renderSetupBox(card: HTMLElement) {
     });
   }
 
-  if (step.command) {
-    const cmdRow = el(box, 'cmd-row');
-    text(cmdRow, step.command, 'cmd-text', 'code');
-    btn(cmdRow, 'Copy', () => void copyText(step.command!, `${guide.bin} install command`), 'outline', 'xs', false, false, true);
+  const command = step.command;
+  if (command) {
+    const cmdRow = el(card, 'cmd-row');
+    const code = text(cmdRow, command, 'cmd-text', 'code');
+    code.setAttribute('aria-label', `${guide.bin} install command`);
+    btn(cmdRow, 'Copy', () => void copyText(command, `${guide.bin} install command`), 'ghost', 'xs', false, false, true);
   }
 
-  text(box, step.note, 'setup-note');
+  text(card, step.note, 'hint');
+  text(card, 'The CLI creates a unique hostname on first start. No sign-in or token is required.', 'hint');
 
-  const actions = el(box, 'actions');
-  btn(actions, 'Install docs ↗', () => void host.openUrl(guide.docsUrl), 'outline', 'xs', false, false, true);
-  btn(actions, 'Releases ↗', () => void host.openUrl(guide.releasesUrl), 'ghost', 'xs', false, false, true);
+  const actions = el(card, 'actions account-actions');
+  const rechecking = isPending('recheck');
   btn(
     actions,
     rechecking ? 'Checking…' : 'Re-check CLI',
     () => void recheckCli(),
-    'default',
-    'xs',
+    ready ? 'outline' : 'default',
+    'sm',
     false,
     rechecking,
   );
+  btn(actions, 'Install docs', () => void host.openUrl(guide.docsUrl), 'ghost', 'sm', false, false, true);
+  btn(actions, 'Releases', () => void host.openUrl(guide.releasesUrl), 'ghost', 'xs', false, false, true);
 }
 
-function renderAccountsTab(target: HTMLElement) {
-  const stack = el(target, 'stack');
-  const card = el(stack, 'card');
-  const head = el(card, 'account-head');
-  text(head, 'OpenTunnel', 'account-title');
-  mountBadge(el(head), {
-    label: !providers.opentunnel.cli ? 'CLI missing' : 'Ready',
-    tone: !providers.opentunnel.cli ? 'error' : 'success',
-  });
-  text(
-    card,
-    !providers.opentunnel.cli
-      ? 'opentunnel was not found on PATH on the OpenChamber server.'
-      : 'Ready. No account is needed. OpenTunnel URLs are public, local targets must be HTTP, and the server must be Linux or macOS.',
-    'account-meta',
-  );
-  if (!providers.opentunnel.cli) {
-    renderSetupBox(card);
-  } else {
-    const actions = el(card, 'actions');
-    btn(actions, 'Docs ↗', () => void host.openUrl(CLI_GUIDES.opentunnel.docsUrl), 'ghost', 'sm', false, false, true);
+function submitForm(blocked: boolean) {
+  formError = '';
+  formSuccess = '';
+  formInvalid = '';
+  const port = Number(form.port);
+  if (!form.name.trim() || !Number.isInteger(port) || port < 1 || port > 65535) {
+    formInvalid = !form.name.trim() ? 'name' : 'port';
+    formError = 'Enter a tunnel name and a port between 1 and 65535.';
+    render();
+    focusFormProblem();
+    return;
   }
+  if (!form.publicConfirmed) {
+    formInvalid = 'confirm';
+    formError = 'Turn on "Confirm public exposure" to create a public tunnel.';
+    render();
+    focusFormProblem();
+    return;
+  }
+  if (!editing && blocked) {
+    formError = 'OpenTunnel is not available on this server yet. Open Accounts for setup.';
+    render();
+    return;
+  }
+  const payload = {
+    ...(editing ? { id: editing } : {}),
+    name: form.name.trim(),
+    port,
+    keepRunning: form.keepRunning,
+  };
+  void act(
+    { kind: 'save' },
+    editing ? 'PUT' : 'POST',
+    '/tunnels',
+    payload,
+    editing ? 'Tunnel updated.' : 'Tunnel created.',
+    () => {
+      formSuccess = editing ? 'Tunnel updated.' : 'Tunnel created.';
+      justSaved = true;
+      if (saveTimer !== undefined) clearTimeout(saveTimer);
+      saveTimer = setTimeout(() => {
+        saveTimer = undefined;
+        justSaved = false;
+        formSuccess = '';
+        editing = null;
+        view = 'list';
+        render();
+      }, 900);
+    },
+  );
 }
 
 function renderFormView(target: HTMLElement) {
   const header = el(target, 'form-head');
-  btn(header, '← Back', () => {
-    editing = null;
-    view = 'list';
-    error = '';
-    render();
-  }, 'ghost', 'sm');
+  btn(header, 'Back', closeForm, 'ghost', 'sm');
   text(header, editing ? 'Edit tunnel' : 'New tunnel', 'form-title', 'h2');
 
-  const card = el(target, 'card');
+  const card = el(target, 'card form-card');
   const blocked = !providers.opentunnel.cli || serverPlatform === 'win32';
-
-  mountTextField(el(card), {
-    label: 'Name',
-    value: form.name,
-    placeholder: 'e.g. web-app',
-    onChange: (v) => { form.name = v; },
-    helper: 'A short label for this tunnel.',
-  });
-
-  mountTextField(el(card, 'field-grid'), {
-    label: 'Local port',
-    value: form.port,
-    placeholder: '3000',
-    mono: true,
-    onChange: (v) => { form.port = v; },
-    helper: 'Port your local HTTP server listens on.',
-  });
-
-  text(el(card), 'OpenTunnel forwards plaintext HTTP to the local target.', 'muted');
 
   if (blocked) {
     mountBanner(el(card), {
@@ -728,38 +989,54 @@ function renderFormView(target: HTMLElement) {
         ? 'OpenTunnel cannot host a tunnel on a Windows server. Move the OpenChamber server to Linux or macOS.'
         : 'Install opentunnel on the OpenChamber server before starting this tunnel.',
       action: {
-        label: serverPlatform === 'win32' ? 'Docs ↗' : 'Setup & accounts',
+        label: serverPlatform === 'win32' ? 'Docs' : 'Setup & accounts',
         onClick: () => {
           if (serverPlatform === 'win32') {
             void host.openUrl(CLI_GUIDES.opentunnel.docsUrl);
           } else {
-            view = 'list';
-            tab = 'accounts';
-            render();
+            switchView('accounts');
           }
         },
       },
     });
   }
 
-  mountBanner(el(card), {
-    tone: 'warning',
-    title: 'Public tunnel',
-    body: `OpenTunnel URLs are public: anyone with the URL can reach port ${form.port}. The hostname is not authentication.`,
-  });
-  const confirmSwitch = mountSwitch(el(card), {
-    label: 'Confirm public exposure',
-    checked: form.publicConfirmed,
+  const nameWrap = el(card);
+  mountTextField(nameWrap, {
+    label: 'Name',
+    value: form.name,
+    placeholder: 'e.g. web-app',
+    disabled: justSaved,
     onChange: (v) => {
-      form.publicConfirmed = v;
-      confirmSwitch.update({ checked: v });
+      form.name = v;
+      syncFormValidation();
     },
-    description: 'Required for public OpenTunnel URLs.',
+    helper: 'A short label for this tunnel.',
   });
+  markFieldInvalid(nameWrap, formInvalid === 'name');
 
-  const keepSwitch = mountSwitch(el(card), {
+  const portWrap = el(card);
+  mountTextField(portWrap, {
+    label: 'Local port',
+    value: form.port,
+    placeholder: '3000',
+    mono: true,
+    disabled: justSaved,
+    onChange: (v) => {
+      form.port = v;
+      syncFormValidation();
+    },
+    helper: 'OpenTunnel forwards plaintext HTTP to this port.',
+  });
+  const portInput = portWrap.querySelector('input');
+  if (portInput) portInput.setAttribute('inputmode', 'numeric');
+  markFieldInvalid(portWrap, formInvalid === 'port');
+
+  const keepWrap = el(card, 'switch-card');
+  const keepSwitch = mountSwitch(keepWrap, {
     label: 'Keep running after OpenChamber exits',
     checked: form.keepRunning,
+    disabled: justSaved,
     onChange: (v) => {
       form.keepRunning = v;
       keepSwitch.update({ checked: v });
@@ -767,65 +1044,79 @@ function renderFormView(target: HTMLElement) {
     description: 'Off by default. Detaches the tunnel process in the background.',
   });
 
+  const warning = el(card, 'warning-card');
+  warning.setAttribute('role', 'note');
+  warning.textContent = 'OpenTunnel URLs are public. Anyone with the URL can reach your local service. The unguessable hostname is not authentication.';
+
+  const confirmWrap = el(card, 'switch-card');
+  if (formInvalid === 'confirm') confirmWrap.classList.add('is-invalid');
+  const confirmSwitch = mountSwitch(confirmWrap, {
+    label: 'Confirm public exposure',
+    checked: form.publicConfirmed,
+    disabled: justSaved,
+    onChange: (v) => {
+      form.publicConfirmed = v;
+      confirmSwitch.update({ checked: v });
+    },
+    description: 'Required to create a tunnel.',
+  });
+
+  const err = text(card, formError, 'form-error', 'p');
+  err.setAttribute('role', 'alert');
+  err.setAttribute('aria-live', 'assertive');
+
+  function syncFormValidation() {
+    if (formInvalid !== 'name' && formInvalid !== 'port') {
+      markFieldInvalid(nameWrap, false);
+      markFieldInvalid(portWrap, false);
+      return;
+    }
+    const port = Number(form.port);
+    const nameValid = form.name.trim().length > 0;
+    const portValid = Number.isInteger(port) && port >= 1 && port <= 65535;
+    if (nameValid && portValid) {
+      formError = '';
+      formInvalid = '';
+      err.textContent = '';
+      markFieldInvalid(nameWrap, false);
+      markFieldInvalid(portWrap, false);
+      return;
+    }
+    formInvalid = !nameValid ? 'name' : 'port';
+    markFieldInvalid(nameWrap, formInvalid === 'name');
+    markFieldInvalid(portWrap, formInvalid === 'port');
+  }
+
   const saving = isPending('save');
-  const actions = el(card, 'actions');
+  const actions = el(card, 'form-actions');
   btn(
     actions,
-    saving ? (editing ? 'Saving…' : 'Creating…') : editing ? 'Save changes' : 'Create tunnel',
-    () => {
-      const port = Number(form.port);
-      if (!form.name.trim() || !Number.isInteger(port) || port < 1 || port > 65535) {
-        error = 'Enter a tunnel name and a port between 1 and 65535.';
-        render();
-        return;
-      }
-      if (!form.publicConfirmed) {
-        error = 'Turn on "Confirm public exposure" to create a public tunnel.';
-        render();
-        return;
-      }
-      const payload = {
-        ...(editing ? { id: editing } : {}),
-        name: form.name.trim(),
-        port,
-        keepRunning: form.keepRunning,
-      };
-      void act(
-        { kind: 'save' },
-        editing ? 'PUT' : 'POST',
-        '/tunnels',
-        payload,
-        editing ? 'Tunnel updated.' : 'Tunnel created.',
-        () => {
-          editing = null;
-          view = 'list';
-        },
-      );
-    },
+    justSaved
+      ? (editing ? 'Saved' : 'Created')
+      : saving
+        ? (editing ? 'Saving…' : 'Creating…')
+        : editing ? 'Save changes' : 'Create tunnel',
+    () => submitForm(blocked),
     'default',
     'sm',
-    (!editing && blocked) || saving,
+    (!editing && blocked) || saving || justSaved,
     saving,
   );
-  btn(
-    actions,
-    'Cancel',
-    () => {
-      editing = null;
-      view = 'list';
-      error = '';
-      render();
-    },
-    'ghost',
-    'sm',
-  );
+  btn(actions, 'Cancel', closeForm, 'ghost', 'sm', saving || justSaved);
+
+  if (formSuccess) {
+    const ok = text(card, formSuccess, 'form-success', 'p');
+    ok.setAttribute('role', 'status');
+    ok.setAttribute('aria-live', 'polite');
+  }
 }
 
 function render() {
   if (!ready) return;
   root.replaceChildren();
   try {
-    renderTopbar(root);
+    renderHeader(root);
+    renderTabs(root);
     if (error) mountBanner(el(root), { tone: 'error', title: 'Action failed', body: error });
     if (notice) mountBanner(el(root), { tone: 'success', title: notice });
 
@@ -846,6 +1137,7 @@ function render() {
     });
     btn(root, 'Retry', render, 'outline', 'sm');
   }
+  scheduleLogsWatch();
 }
 
 host.onReady((context) => {

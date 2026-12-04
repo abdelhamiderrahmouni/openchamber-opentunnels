@@ -403,6 +403,8 @@ async function startOpenTunnel(t, gen, state) {
   }
   const profile = t.providerId;
   logBuffers.set(t.id, "");
+  record(t, `Starting OpenTunnel...
+`);
   delete t.error;
   const version = parseVersion(await run("opentunnel", ["--version"], 4000));
   if (aborted(t, gen))
@@ -413,6 +415,8 @@ async function startOpenTunnel(t, gen, state) {
   if (status.noTunnel || !routeTargetMatches(status, "@", t.port)) {
     if (aborted(t, gen))
       return;
+    record(t, `Creating tunnel and route for port ${t.port}...
+`);
     await bootstrapRoute(t, profile, version, `127.0.0.1:${t.port}`, state);
     if (aborted(t, gen))
       return;
@@ -441,6 +445,8 @@ async function startOpenTunnel(t, gen, state) {
   if (aborted(t, gen))
     return;
   const [bin = "", ...args] = commandFor(t);
+  record(t, `Starting foreground service...
+`);
   const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env: childEnv(), detached: t.keepRunning });
   processes.set(t.id, child);
   const startup = attachChild(t, child, gen);
